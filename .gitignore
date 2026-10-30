@@ -218,3 +218,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+datasets/sift/*
+datasets/glove/*
+!datasets/**/.gitkeep
+.venv/
+__pycache__/
