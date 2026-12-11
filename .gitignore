@@ -222,5 +222,9 @@ __marimo__/
 datasets/sift/*
 datasets/glove/*
 !datasets/**/.gitkeep
+results/*
+!results/.gitkeep
+VSE.env/
 .venv/
 __pycache__/
+.DS_Store
