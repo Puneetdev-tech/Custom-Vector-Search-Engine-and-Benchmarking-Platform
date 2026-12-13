@@ -1,0 +1,11 @@
+.git/
+.gitignore
+VSE.env/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+datasets/
+results/
+tests/
