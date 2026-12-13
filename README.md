@@ -68,6 +68,19 @@ PYTHONPATH=. python -m benchmark.runner --n-base 500 --n-queries 30 --dim 64 --t
 PYTHONPATH=. python -c "from benchmark.plots import generate_benchmark_plots; generate_benchmark_plots()"
 ```
 
+### Benchmark Results (Random Test Data)
+
+The following results were measured on **random synthetic test vectors** (`500` base vectors, `30` queries, `64` dimensions, `cosine` similarity, `top_k=10`) on macOS (`Python 3.14.4`, `NumPy 2.5.4`, `faiss-cpu` not installed):
+
+| Engine | Parameters | Build Time (s) | Recall@10 | p50 (ms) | p95 (ms) | QPS |
+|---|---|---:|---:|---:|---:|---:|
+| `BruteForceIndex` | `metric="cosine"` | 0.0003 | 1.000 | 0.193 | 0.785 | 3353.7 |
+| `HNSWIndex` | `M=16, ef_construction=100, ef_search=16` | 27.990 | 0.950 | 0.786 | 1.439 | 1087.4 |
+| `HNSWIndex` | `M=16, ef_construction=100, ef_search=32` | 27.990 | 0.993 | 1.142 | 2.905 | 729.6 |
+| `HNSWIndex` | `M=16, ef_construction=100, ef_search=64` | 27.990 | 1.000 | 1.774 | 2.227 | 577.8 |
+
+> *Note: On a small 500-vector dataset, vectorized NumPy brute force is faster than pure-Python HNSW graph traversal; HNSW's sub-linear scaling advantage appears on larger corpora (e.g., SIFT/GloVe).*
+
 ## Running FastAPI & Streamlit
 
 ```bash
