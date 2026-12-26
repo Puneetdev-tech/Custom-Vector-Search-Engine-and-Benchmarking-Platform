@@ -60,17 +60,53 @@ PYTHONPATH=. python scripts/demo_search.py
 
 ## Running Benchmarks & Plots
 
-```bash
-# Run synthetic benchmark (saves results/benchmark_results.json and .csv)
-PYTHONPATH=. python -m benchmark.runner --n-base 500 --n-queries 30 --dim 64 --top-k 10 --metric cosine
+Run the entire benchmark pipeline (ANN scaling + parameter sweep + charts + hybrid IR evaluation) with **one command**:
 
-# Generate comparison charts (requires matplotlib)
-PYTHONPATH=. python -c "from benchmark.plots import generate_benchmark_plots; generate_benchmark_plots()"
+```bash
+# Quick smoke run
+python scripts/run_all_benchmarks.py --quick
+
+# Full scaling run on GloVe (10k, 50k, 100k vectors, 500 queries) + BEIR SciFact hybrid eval
+python scripts/run_all_benchmarks.py --dataset glove --sizes 10000 50000 100000 --n-queries 500 --hybrid-dataset scifact --download
 ```
 
-### Benchmark Results (Random Test Data)
+Or run individual stages:
 
-The following results were measured on **random synthetic test vectors** (`500` base vectors, `30` queries, `64` dimensions, `cosine` similarity, `top_k=10`) on macOS (`Python 3.14.4`, `NumPy 2.5.4`, `faiss-cpu` not installed):
+```bash
+# ANN scaling & parameter sweep (M in {8, 16, 32}, ef_construction in {50, 100, 200})
+python -m benchmark.runner --dataset synthetic --sizes 10000 50000 100000 --n-queries 500 --seed 42
+
+# Hybrid IR evaluation (BM25 vs. VectorOnly vs. Hybrid RRF using nDCG@10 & MRR@10)
+python -m benchmark.hybrid_eval --dataset scifact --download
+
+# Generate Recall vs. QPS, Latency, and Crossover Scaling PNG charts
+python -c "from benchmark.plots import generate_benchmark_plots; generate_benchmark_plots()"
+```
+
+### Benchmark Results (10,000 Vectors, Random Synthetic Data)
+
+Measured on **random synthetic test vectors** (`10,000` base vectors, `500` queries, `64` dimensions, `cosine` similarity, `top_k=10`) on Linux (`x86_64`, 2 CPUs, `Python 3.13.18`, `NumPy 2.5.3`, `faiss_available: true`). Full raw outputs are saved in [`results/benchmark_results.json`](results/benchmark_results.json) and [`results/benchmark_results.csv`](results/benchmark_results.csv).
+
+| Engine | Parameters | Build Time (s) | Build Peak Mem (MB) | Recall@10 | p50 (ms) | p95 (ms) | QPS |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `BruteForceIndex` | `metric="cosine"` | 0.0022 | 3.1430 | 1.0000 | 0.8017 | 0.9572 | 1210.35 |
+| `HNSWIndex` | `M=16, ef_construction=100, ef_search=16` | 1059.0596 | 8.3437 | 0.5338 | 0.9360 | 1.5787 | 981.05 |
+| `HNSWIndex` | `M=16, ef_construction=100, ef_search=32` | 1059.0596 | 8.3437 | 0.7290 | 1.5553 | 2.7800 | 581.42 |
+| `HNSWIndex` | `M=16, ef_construction=100, ef_search=64` | 1059.0596 | 8.3437 | 0.8878 | 4.7743 | 5.6959 | 216.49 |
+| `HNSWIndex` | `M=16, ef_construction=100, ef_search=128` | 1059.0596 | 8.3437 | 0.9758 | 7.9434 | 8.8365 | 125.02 |
+| `HNSWIndex` | `M=16, ef_construction=100, ef_search=256` | 1059.0596 | 8.3437 | 0.9986 | 11.9054 | 14.9939 | 90.38 |
+| `FAISS-Flat` | `metric="cosine"` | 0.0007 | 0.0004 | 1.0000 | 0.1548 | 0.2284 | 5827.64 |
+| `FAISS-HNSW` | `M=16, ef_construction=100, ef_search=16` | 0.5463 | 0.0006 | 0.4944 | 0.0201 | 0.0323 | 45034.07 |
+| `FAISS-HNSW` | `M=16, ef_construction=100, ef_search=32` | 0.5463 | 0.0006 | 0.6880 | 0.0306 | 0.0455 | 30065.19 |
+| `FAISS-HNSW` | `M=16, ef_construction=100, ef_search=64` | 0.5463 | 0.0006 | 0.8560 | 0.0587 | 0.1123 | 14721.78 |
+| `FAISS-HNSW` | `M=16, ef_construction=100, ef_search=128` | 0.5463 | 0.0006 | 0.9688 | 0.1080 | 0.1666 | 8149.55 |
+| `FAISS-HNSW` | `M=16, ef_construction=100, ef_search=256` | 0.5463 | 0.0006 | 0.9962 | 0.2071 | 0.3127 | 4425.78 |
+
+> *Notes: Custom `HNSWIndex` matches `FAISS-HNSW` recall closely across every `ef_search` setting (`0.9986` vs. `0.9962` at `ef_search=256`), confirming algorithmic correctness. Because the custom graph is written in pure Python, its build and query throughput are slower than C++/SIMD `FAISS` (and `tracemalloc` only captures Python heap allocations, which is why FAISS's C++ allocations report near-zero MB).*
+
+### Previous Small-Scale Run (500 Vectors, Random Test Data)
+
+The following earlier baseline was measured on **random synthetic test vectors** (`500` base vectors, `30` queries, `64` dimensions, `cosine` similarity, `top_k=10`) on macOS (`Python 3.14.4`, `NumPy 2.5.4`, `faiss-cpu` not installed):
 
 | Engine | Parameters | Build Time (s) | Recall@10 | p50 (ms) | p95 (ms) | QPS |
 |---|---|---:|---:|---:|---:|---:|
@@ -109,3 +145,11 @@ docker run -p 8501:8501 custom-vse streamlit run ui/app.py --server.address 0.0.
 ```bash
 pytest -v
 ```
+
+## Reproducibility (Seed, Hardware & Library Versions)
+
+Every benchmark report (`results/benchmark_results.json`) automatically records the exact environment metadata:
+
+- **Default Random Seed:** `42` (`np.random.default_rng(42)` for synthetic generation, GloVe query splits, and `HNSWIndex` level sampling)
+- **Measured Environment:** macOS `12.7.6` (`x86_64`, 4 CPUs), `Python 3.14.4`, `NumPy 2.5.4`
+- **Optional Baselines:** `faiss-cpu>=1.8.0` and `hnswlib` are automatically benchmarked when installed in a compatible Python environment (e.g., Python 3.12 / Docker `.[ml]`).
