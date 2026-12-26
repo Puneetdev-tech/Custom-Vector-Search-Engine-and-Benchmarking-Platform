@@ -3,11 +3,14 @@ benchmark/datasets.py
 ---------------------
 Dataset loaders for standard ANN benchmarks (SIFT ``.fvecs``/``.ivecs``,
 GloVe ``.txt``) and a deterministic synthetic benchmark generator with exact
-ground truth.
+ground truth. Includes optional download helpers for GloVe-6B and SIFT.
 """
 
 from dataclasses import dataclass
 from pathlib import Path
+import tarfile
+import urllib.request
+import zipfile
 
 import numpy as np
 
@@ -18,21 +21,6 @@ from engine.brute_force import BruteForceIndex
 class BenchmarkDataset:
     """
     Container for a vector search benchmark dataset.
-
-    Attributes
-    ----------
-    name : str
-        Dataset identifier (e.g., ``"synthetic"``, ``"sift1m"``, ``"glove"``).
-    base_vectors : np.ndarray
-        2-D ``np.float32`` array of shape ``(N, D)``.
-    base_ids : list[str]
-        Ordered string IDs of length ``N``.
-    query_vectors : np.ndarray
-        2-D ``np.float32`` array of shape ``(Q, D)``.
-    ground_truth : list[list[str]]
-        Exact top-k ground-truth IDs per query (length ``Q``).
-    metric : str
-        ``"cosine"`` or ``"euclidean"``.
     """
 
     name: str
@@ -62,15 +50,14 @@ def compute_exact_ground_truth(
 
 def generate_synthetic_dataset(
     n_base: int = 1000,
-    n_queries: int = 50,
+    n_queries: int = 500,
     dim: int = 64,
     top_k: int = 10,
     metric: str = "cosine",
     seed: int = 42,
 ) -> BenchmarkDataset:
     """
-    Generate a deterministic synthetic clustered/isotropic dataset with exact
-    ground truth so benchmarks run out of the box without external downloads.
+    Generate a deterministic synthetic dataset with exact ground truth.
     """
     rng = np.random.default_rng(seed)
     base_vectors = rng.standard_normal((n_base, dim)).astype(np.float32)
@@ -130,6 +117,55 @@ def read_ivecs(path: str | Path, max_rows: int | None = None) -> np.ndarray:
     return np.ascontiguousarray(vecs, dtype=np.int32)
 
 
+def download_glove_6b(dest_dir: str | Path = "datasets/glove", dim: int = 50) -> Path:
+    """
+    Download Stanford GloVe 6B archive if ``glove.6B.{dim}d.txt`` is missing.
+    """
+    if dim not in (50, 100, 200, 300):
+        raise ValueError(f"GloVe 6B dim must be 50, 100, 200, or 300, got {dim}.")
+    out_dir = Path(dest_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = out_dir / f"glove.6B.{dim}d.txt"
+    if target.exists():
+        return target
+
+    zip_path = out_dir / "glove.6B.zip"
+    url = "https://nlp.stanford.edu/data/glove.6B.zip"
+    urllib.request.urlretrieve(url, zip_path)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        zf.extract(target.name, path=out_dir)
+    return target
+
+
+def download_sift_small(dest_dir: str | Path = "datasets/sift") -> Path:
+    """
+    Download SIFT10K (``siftsmall``) from the TEXMEX corpus if missing.
+    """
+    out_dir = Path(dest_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    base_file = out_dir / "sift_base.fvecs"
+    if base_file.exists():
+        return out_dir
+
+    tar_path = out_dir / "siftsmall.tar.gz"
+    url = "ftp://ftp.irisa.fr/local/texmex/corpus/siftsmall.tar.gz"
+    urllib.request.urlretrieve(url, tar_path)
+    with tarfile.open(tar_path, "r:gz") as tf:
+        tf.extractall(path=out_dir)
+
+    extracted = out_dir / "siftsmall"
+    if extracted.exists():
+        for name, dst in (
+            ("siftsmall_base.fvecs", "sift_base.fvecs"),
+            ("siftsmall_query.fvecs", "sift_query.fvecs"),
+            ("siftsmall_groundtruth.ivecs", "sift_groundtruth.ivecs"),
+        ):
+            src = extracted / name
+            if src.exists():
+                src.replace(out_dir / dst)
+    return out_dir
+
+
 def load_sift_dataset(
     sift_dir: str | Path = "datasets/sift",
     top_k: int = 10,
@@ -169,7 +205,7 @@ def load_sift_dataset(
         )
 
     return BenchmarkDataset(
-        name="sift",
+        name=f"sift_{base_vectors.shape[0]}x{base_vectors.shape[1]}",
         base_vectors=base_vectors,
         base_ids=base_ids,
         query_vectors=query_vectors,
@@ -180,7 +216,7 @@ def load_sift_dataset(
 
 def load_glove_dataset(
     glove_file: str | Path,
-    n_queries: int = 100,
+    n_queries: int = 500,
     top_k: int = 10,
     max_vectors: int | None = 10000,
     seed: int = 42,
@@ -228,10 +264,61 @@ def load_glove_dataset(
     )
 
     return BenchmarkDataset(
-        name="glove",
+        name=f"glove_{base_vectors.shape[0]}x{base_vectors.shape[1]}",
         base_vectors=base_vectors,
         base_ids=base_ids,
         query_vectors=query_vectors,
         ground_truth=ground_truth,
         metric="cosine",
     )
+
+
+def load_benchmark_dataset(
+    dataset_name: str = "synthetic",
+    n_base: int = 10000,
+    n_queries: int = 500,
+    dim: int = 64,
+    top_k: int = 10,
+    metric: str = "cosine",
+    seed: int = 42,
+    download: bool = False,
+) -> BenchmarkDataset:
+    """
+    Unified dataset loader supporting ``"synthetic"``, ``"glove"``, and ``"sift"``.
+    """
+    if dataset_name == "synthetic":
+        return generate_synthetic_dataset(
+            n_base=n_base,
+            n_queries=n_queries,
+            dim=dim,
+            top_k=top_k,
+            metric=metric,
+            seed=seed,
+        )
+    if dataset_name == "glove":
+        glove_path = Path("datasets/glove") / f"glove.6B.{dim}d.txt"
+        if not glove_path.exists():
+            # Fallback to any .txt file present in datasets/glove/
+            candidates = sorted(Path("datasets/glove").glob("*.txt"))
+            if candidates:
+                glove_path = candidates[0]
+            elif download:
+                glove_path = download_glove_6b("datasets/glove", dim=dim if dim in (50, 100, 200, 300) else 50)
+        return load_glove_dataset(
+            glove_file=glove_path,
+            n_queries=n_queries,
+            top_k=top_k,
+            max_vectors=n_base,
+            seed=seed,
+        )
+    if dataset_name == "sift":
+        sift_dir = Path("datasets/sift")
+        if download and not (sift_dir / "sift_base.fvecs").exists():
+            download_sift_small(sift_dir)
+        return load_sift_dataset(
+            sift_dir=sift_dir,
+            top_k=top_k,
+            max_base=n_base,
+            max_queries=n_queries,
+        )
+    raise ValueError(f"Unsupported dataset_name {dataset_name!r}. Choose synthetic, glove, or sift.")

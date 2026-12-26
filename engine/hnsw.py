@@ -9,6 +9,7 @@ Implements:
 - Greedy upper-layer traversal (ef = 1)
 - Beam search on layer 0 (ef_search / ef_construction)
 - Bidirectional neighbor linking with heuristic neighbor selection & pruning
+- Contiguous pre-allocated float32 matrix + vectorized batch neighbor scoring
 - Unified higher-is-better scoring matching BruteForceIndex
 """
 
@@ -80,9 +81,12 @@ class HNSWIndex(VectorIndex):
 
         self._ids: list[str] = []
         self._id_set: set[str] = set()
-        self._vectors: list[np.ndarray] = []
-        self._norms: list[float] = []
         self._dim: int | None = None
+
+        # Pre-allocated contiguous storage (stores unit vectors for cosine)
+        self._vec_matrix: np.ndarray | None = None
+        self._capacity: int = 0
+        self._is_zero: list[bool] = []
 
         # _layers[level][node_idx] -> list of neighbor node_idx
         self._layers: list[dict[int, list[int]]] = []
@@ -94,25 +98,73 @@ class HNSWIndex(VectorIndex):
         """Return the vector dimension D, or None if the index is empty."""
         return self._dim
 
+    def _ensure_capacity(self, needed: int, dim: int) -> None:
+        """Grow the contiguous float32 vector matrix exponentially as needed."""
+        if self._vec_matrix is None:
+            cap = max(64, needed)
+            self._vec_matrix = np.empty((cap, dim), dtype=np.float32)
+            self._capacity = cap
+            return
+        if needed <= self._capacity:
+            return
+        new_cap = self._capacity
+        while new_cap < needed:
+            new_cap *= 2
+        new_mat = np.empty((new_cap, dim), dtype=np.float32)
+        n_cur = len(self._ids)
+        if n_cur > 0:
+            new_mat[:n_cur] = self._vec_matrix[:n_cur]
+        self._vec_matrix = new_mat
+        self._capacity = new_cap
+
     def _sample_level(self) -> int:
         """Sample an insertion layer using exponentially decaying probability."""
         u = max(float(self._rng.random()), 1e-12)
         return int(-math.log(u) * self.mL)
 
-    def _distance_vec(
-        self, query: np.ndarray, query_norm: float, node_idx: int
-    ) -> float:
-        """Compute internal distance (lower = closer) between query and node."""
-        target = self._vectors[node_idx]
+    def _prepare_query(self, vec: np.ndarray) -> tuple[np.ndarray, bool]:
+        """Prepare a 1-D float32 query vector (L2-normalized for cosine)."""
         if self.metric == "cosine":
-            target_norm = self._norms[node_idx]
-            if query_norm == 0.0 or target_norm == 0.0:
-                sim = 0.0
-            else:
-                sim = float(np.dot(query, target) / (query_norm * target_norm))
-                sim = max(-1.0, min(1.0, sim))
+            norm = float(np.linalg.norm(vec))
+            if norm == 0.0:
+                return vec, True
+            return (vec / norm).astype(np.float32), False
+        return vec, False
+
+    def _distance_single(
+        self, q_prep: np.ndarray, q_is_zero: bool, node_idx: int
+    ) -> float:
+        """Compute internal distance (lower = closer) between prepared query and node."""
+        assert self._vec_matrix is not None
+        target = self._vec_matrix[node_idx]
+        if self.metric == "cosine":
+            if q_is_zero or self._is_zero[node_idx]:
+                return 1.0
+            sim = float(np.dot(q_prep, target))
+            if sim > 1.0:
+                sim = 1.0
+            elif sim < -1.0:
+                sim = -1.0
             return 1.0 - sim
-        return float(np.linalg.norm(query - target))
+        return float(np.linalg.norm(q_prep - target))
+
+    def _distances_batch(
+        self, q_prep: np.ndarray, q_is_zero: bool, node_ids: list[int]
+    ) -> np.ndarray:
+        """Vectorized batch distance from prepared query to a list of node IDs."""
+        assert self._vec_matrix is not None
+        if self.metric == "cosine":
+            if q_is_zero:
+                return np.ones(len(node_ids), dtype=np.float32)
+            sub = self._vec_matrix[node_ids]
+            sims = np.clip(sub @ q_prep, -1.0, 1.0)
+            dists = 1.0 - sims
+            for i, nid in enumerate(node_ids):
+                if self._is_zero[nid]:
+                    dists[i] = 1.0
+            return dists
+        sub = self._vec_matrix[node_ids]
+        return np.linalg.norm(sub - q_prep, axis=1)
 
     def _distance_to_score(self, dist: float) -> float:
         """Convert internal distance to higher-is-better score."""
@@ -122,8 +174,8 @@ class HNSWIndex(VectorIndex):
 
     def _greedy_search_layer(
         self,
-        query: np.ndarray,
-        query_norm: float,
+        q_prep: np.ndarray,
+        q_is_zero: bool,
         entry_id: int,
         entry_dist: float,
         level: int,
@@ -136,19 +188,23 @@ class HNSWIndex(VectorIndex):
 
         while changed:
             changed = False
-            for nb_id in layer.get(curr_id, ()):
-                d = self._distance_vec(query, query_norm, nb_id)
-                if d < curr_dist:
-                    curr_dist = d
-                    curr_id = nb_id
-                    changed = True
+            nbs = layer.get(curr_id)
+            if not nbs:
+                break
+            dists = self._distances_batch(q_prep, q_is_zero, nbs)
+            best_pos = int(np.argmin(dists))
+            best_d = float(dists[best_pos])
+            if best_d < curr_dist:
+                curr_dist = best_d
+                curr_id = nbs[best_pos]
+                changed = True
 
         return curr_id, curr_dist
 
     def _search_layer(
         self,
-        query: np.ndarray,
-        query_norm: float,
+        q_prep: np.ndarray,
+        q_is_zero: bool,
         entry_id: int,
         ef: int,
         level: int,
@@ -157,12 +213,10 @@ class HNSWIndex(VectorIndex):
         Beam search on a single layer returning up to ``ef`` closest nodes
         as ``[(dist, node_id), ...]`` sorted ascending by distance.
         """
-        entry_dist = self._distance_vec(query, query_norm, entry_id)
+        entry_dist = self._distance_single(q_prep, q_is_zero, entry_id)
         visited: set[int] = {entry_id}
 
-        # Min-heap of candidates to explore: (dist, node_id)
         candidates: list[tuple[float, int]] = [(entry_dist, entry_id)]
-        # Max-heap of best results found so far: (-dist, node_id)
         results: list[tuple[float, int]] = [(-entry_dist, entry_id)]
         layer = self._layers[level]
 
@@ -172,14 +226,15 @@ class HNSWIndex(VectorIndex):
             if c_dist > furthest_dist and len(results) >= ef:
                 break
 
-            for nb_id in layer.get(c_id, ()):
-                if nb_id in visited:
-                    continue
-                visited.add(nb_id)
+            unvisited = [nb for nb in layer.get(c_id, ()) if nb not in visited]
+            if not unvisited:
+                continue
+            visited.update(unvisited)
 
-                nb_dist = self._distance_vec(query, query_norm, nb_id)
+            nb_dists = self._distances_batch(q_prep, q_is_zero, unvisited)
+            for nb_id, nb_dist_raw in zip(unvisited, nb_dists):
+                nb_dist = float(nb_dist_raw)
                 furthest_dist = -results[0][0]
-
                 if nb_dist < furthest_dist or len(results) < ef:
                     heapq.heappush(candidates, (nb_dist, nb_id))
                     heapq.heappush(results, (-nb_dist, nb_id))
@@ -205,27 +260,25 @@ class HNSWIndex(VectorIndex):
         if len(candidates) <= max_neighbors:
             return [nid for _, nid in candidates]
 
+        assert self._vec_matrix is not None
         selected: list[int] = []
         discarded: list[tuple[float, int]] = []
 
         for dist_to_base, cand_id in candidates:
             if len(selected) >= max_neighbors:
                 break
-            cand_vec = self._vectors[cand_id]
-            cand_norm = self._norms[cand_id]
-
-            closer_to_selected = False
-            for sel_id in selected:
-                if self._distance_vec(cand_vec, cand_norm, sel_id) < dist_to_base:
-                    closer_to_selected = True
-                    break
-
-            if not closer_to_selected:
+            if not selected:
                 selected.append(cand_id)
-            else:
-                discarded.append((dist_to_base, cand_id))
+                continue
 
-        # Keep pruned connections if we haven't reached max_neighbors.
+            cand_vec = self._vec_matrix[cand_id]
+            cand_zero = self._is_zero[cand_id]
+            dists_to_sel = self._distances_batch(cand_vec, cand_zero, selected)
+            if float(np.min(dists_to_sel)) < dist_to_base:
+                discarded.append((dist_to_base, cand_id))
+            else:
+                selected.append(cand_id)
+
         for _, cand_id in discarded:
             if len(selected) >= max_neighbors:
                 break
@@ -284,15 +337,16 @@ class HNSWIndex(VectorIndex):
             self._dim = dim
 
         vecs_f32 = np.ascontiguousarray(vectors, dtype=np.float32)
+        self._ensure_capacity(len(self._ids) + len(ids), dim)
+        assert self._vec_matrix is not None
 
         for doc_id, row in zip(ids, vecs_f32):
-            vec = np.ascontiguousarray(row.copy(), dtype=np.float32)
-            norm = float(np.linalg.norm(vec))
+            q_prep, q_is_zero = self._prepare_query(row)
             node_id = len(self._ids)
             self._ids.append(doc_id)
             self._id_set.add(doc_id)
-            self._vectors.append(vec)
-            self._norms.append(norm)
+            self._vec_matrix[node_id] = q_prep
+            self._is_zero.append(q_is_zero)
 
             level = self._sample_level()
             while len(self._layers) <= level:
@@ -306,18 +360,18 @@ class HNSWIndex(VectorIndex):
                 continue
 
             curr_id = self._entry_point
-            curr_dist = self._distance_vec(vec, norm, curr_id)
+            curr_dist = self._distance_single(q_prep, q_is_zero, curr_id)
 
             # Phase 1: Greedy descent from top layer down to level + 1.
             for l in range(self._max_level, level, -1):
                 curr_id, curr_dist = self._greedy_search_layer(
-                    vec, norm, curr_id, curr_dist, l
+                    q_prep, q_is_zero, curr_id, curr_dist, l
                 )
 
-            # Phase 2: Beam search and bidirectional linking from min(level, max_level) to 0.
+            # Phase 2: Beam search and bidirectional linking down to layer 0.
             for l in range(min(level, self._max_level), -1, -1):
                 candidates = self._search_layer(
-                    vec, norm, curr_id, self.ef_construction, l
+                    q_prep, q_is_zero, curr_id, self.ef_construction, l
                 )
                 max_conn = self.M_max0 if l == 0 else self.M_max
                 neighbors = self._select_neighbors_heuristic(candidates, max_conn)
@@ -328,13 +382,11 @@ class HNSWIndex(VectorIndex):
                     if node_id not in nb_links:
                         nb_links.append(node_id)
                     if len(nb_links) > max_conn:
-                        nb_vec = self._vectors[nb_id]
-                        nb_norm = self._norms[nb_id]
+                        nb_vec = self._vec_matrix[nb_id]
+                        nb_zero = self._is_zero[nb_id]
+                        nb_dists = self._distances_batch(nb_vec, nb_zero, nb_links)
                         scored = sorted(
-                            (
-                                (self._distance_vec(nb_vec, nb_norm, nid), nid)
-                                for nid in nb_links
-                            ),
+                            zip(nb_dists.tolist(), nb_links),
                             key=lambda item: item[0],
                         )
                         self._layers[l][nb_id] = self._select_neighbors_heuristic(
@@ -388,29 +440,24 @@ class HNSWIndex(VectorIndex):
             raise ValueError("query_vector contains NaN or Inf values.")
 
         q = np.ascontiguousarray(query_vector, dtype=np.float32)
-        q_norm = float(np.linalg.norm(q))
+        q_prep, q_is_zero = self._prepare_query(q)
 
         curr_id = self._entry_point
-        curr_dist = self._distance_vec(q, q_norm, curr_id)
+        curr_dist = self._distance_single(q_prep, q_is_zero, curr_id)
 
         for l in range(self._max_level, 0, -1):
             curr_id, curr_dist = self._greedy_search_layer(
-                q, q_norm, curr_id, curr_dist, l
+                q_prep, q_is_zero, curr_id, curr_dist, l
             )
 
         k = min(top_k, len(self._ids))
         ef = max(self.ef_search, k)
-        candidates = self._search_layer(q, q_norm, curr_id, ef, 0)
+        candidates = self._search_layer(q_prep, q_is_zero, curr_id, ef, 0)
 
-        results: list[dict[str, Any]] = []
-        for dist, nid in candidates[:k]:
-            results.append(
-                {
-                    "id": self._ids[nid],
-                    "score": self._distance_to_score(dist),
-                }
-            )
-        # Ensure strict descending sort by score.
+        results: list[dict[str, Any]] = [
+            {"id": self._ids[nid], "score": self._distance_to_score(dist)}
+            for dist, nid in candidates[:k]
+        ]
         results.sort(key=lambda item: item["score"], reverse=True)
         return results
 
